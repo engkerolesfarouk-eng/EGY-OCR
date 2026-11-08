@@ -363,6 +363,8 @@ class ArabicOcr:
         # "Egyptian national ID" mode (chosen by the user): every page is one or
         # more ID cards - card fixes always on, text outside the cards dropped
         self.card_mode = card_mode
+        self._turning = False
+        self._scaling = False
         self.egyptian = egyptian
         self.number_stretch = number_stretch
         # Pages printed with diacritics (shadda, tanween, damma) confuse the main
@@ -495,6 +497,19 @@ class ArabicOcr:
                 page.seconds = time.perf_counter() - t0
                 return page
         boxes = self.det(img)
+        if not self._turning:
+            # a photo taken sideways (or a card upside down): turn it upright
+            # and read it again from the start
+            rot = self._orientation(img, boxes)
+            if rot is not None:
+                self._turning = True
+                try:
+                    page = self.image(cv2.rotate(img, rot), height_pt, width_pt, dpi) \
+                        if rot != cv2.ROTATE_180 else self.image(cv2.rotate(img, rot), width_pt, height_pt, dpi)
+                finally:
+                    self._turning = False
+                page.seconds = time.perf_counter() - t0
+                return page
         n_main = len(boxes)
         boxes = boxes + self._more_boxes(img, boxes)
         # Diacritics decide the reader (see __init__). A book is printed one way
@@ -542,9 +557,92 @@ class ArabicOcr:
                 if on_card:
                     page.lines = [l for l in page.lines if id(l) in on_card]
                 page.fields_only = bool(page.cards)
+        if self.card_mode and not self._turning and not any(c.id_valid for c in page.cards):
+            # no card title read the right way up: maybe the card is upside down
+            from .cards import card_frame
+            if not card_frame(page.lines) and self._orientation(img, boxes[:n_main], upside_down=True) is not None:
+                self._turning = True
+                try:
+                    turned = self.image(cv2.rotate(img, cv2.ROTATE_180), width_pt, height_pt, dpi)
+                finally:
+                    self._turning = False
+                turned.seconds = time.perf_counter() - t0
+                return turned
+        if self.card_mode and not self._scaling and boxes and max(img.shape[:2]) < 2000 \
+                and not any(c.id_valid for c in page.cards):
+            # a small card in a phone photo: letters ~14 px tall lose their dots
+            # and the title can't be read. Read it again at twice the size and
+            # keep that when it finds a valid national ID.
+            from .detect import _height
+            hs = sorted(_height(b) for b in boxes[:n_main] or boxes)
+            if hs[len(hs) // 2] < 22:
+                self._scaling = True
+                try:
+                    big = self.image(cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC),
+                                     width_pt, height_pt, dpi * 2)
+                finally:
+                    self._scaling = False
+                if any(c.id_valid for c in big.cards):
+                    big.seconds = time.perf_counter() - t0
+                    return big
         _apply_taught(page)
         page.seconds = time.perf_counter() - t0
         return page
+
+    _KEYWORDS = ("تحقيق", "الشخصية", "جمهورية", "العربية", "بطاقة")
+
+    def _orientation(self, img, boxes, upside_down: bool = False):
+        """None when the page is upright, else the cv2 rotation that makes it so.
+
+        Most text boxes standing on end means the photo was taken sideways: of
+        the two quarter turns, the one that reads more surely wins. In ID-card
+        mode a card can also be upside down: when the upright reading finds no
+        card title, a half turn is tried too."""
+        if len(boxes) < 2:
+            return None
+        nv = sum(1 for b in boxes if _is_vertical(b.quad))
+        if nv >= max(2, 0.6 * len(boxes)):
+            options = [cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE]
+        elif self.card_mode and upside_down:
+            options = [None, cv2.ROTATE_180]
+        else:
+            return None
+        # score each way by turning only the line crops, not the whole page:
+        # no second detection needed to decide
+        if options[0] is None:
+            pick = [b for b in boxes if not _is_vertical(b.quad)]
+            pick = sorted(pick, key=lambda b: -float(np.ptp(b.quad[:, 0])))[:10]
+        else:
+            pick = [b for b in boxes if _is_vertical(b.quad)]
+            pick = sorted(pick, key=lambda b: -float(np.ptp(b.quad[:, 1])))[:10]
+        if not pick:
+            return None
+        h, w = img.shape[:2]
+        crops = []
+        for b in pick:
+            x0, y0 = max(0, int(b.quad[:, 0].min())), max(0, int(b.quad[:, 1].min()))
+            x1, y1 = min(w, int(np.ceil(b.quad[:, 0].max()))), min(h, int(np.ceil(b.quad[:, 1].max())))
+            if x1 - x0 >= 2 and y1 - y0 >= 2:
+                crops.append(np.ascontiguousarray(img[y0:y1, x0:x1]))
+        if not crops:
+            return None
+        best = None
+        for rot in options:
+            s = self._read_score([c if rot is None else cv2.rotate(c, rot) for c in crops])
+            if rot is None and s >= 1.0:
+                return None              # the card title reads upright: nothing to turn
+            if best is None or s > best[0]:
+                best = (s, rot)
+        return best[1]
+
+    def _read_score(self, crops) -> float:
+        """How surely the line crops read: mean confidence, plus one when a
+        card title word turns up."""
+        from .textfix import visual_to_logical
+        recs = self.rec(crops)
+        conf = float(np.mean([r.confidence for r in recs]))
+        text = " ".join(visual_to_logical(r.text) for r in recs)
+        return conf + (1.0 if any(k in text for k in self._KEYWORDS) else 0.0)
 
     def _cards_page(self, img, width_pt, height_pt, dpi):
         """A sheet with ID cards on it: read each card upright, on its own."""
@@ -760,14 +858,20 @@ class ArabicOcr:
                 texts = [l.text for l in ids]
                 if x1 - x0 > 4 and y1 - y0 > 4:
                     lh = y1 - y0
+                    # a few crops at a time, stopping as soon as the readings
+                    # settle on a valid number (most cards need the first round only)
+                    best = ""
                     for dy in (0.0, 0.15 * lh, 0.3 * lh):
                         c = crop(x0, max(0.0, y0 - dy), x1, min(H - 1.0, y1 + dy))
                         up = cv2.resize(c, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
                         sharp = cv2.addWeighted(up, 1.8, cv2.GaussianBlur(up, (0, 0), 2), -0.8, 0)
-                        for v in (c, sharp):
-                            wide = [cv2.resize(v, (int(v.shape[1] * st), v.shape[0])) for st in (1.0, 1.4, 1.8)]
-                            texts += [r.text for r in self.rec(wide)]
-                best = best_national_id(texts, hint)
+                        batch = [cv2.resize(v, (int(v.shape[1] * st), v.shape[0]))
+                                 for v in (c, sharp) for st in (1.0, 1.4, 1.8)]
+                        texts += [r.text for r in self.rec(batch)]
+                        best = best_national_id(texts, hint)
+                        if best:
+                            break
+                best = best or best_national_id(texts, hint)
                 if best:
                     text = "".join("٠١٢٣٤٥٦٧٨٩"[int(c)] for c in best)
                     if ids:
@@ -911,6 +1015,11 @@ class ArabicOcr:
             out.append(DetBox(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32), b.score))
         return out
 
+    def _det_bands(self, bands, min_h, h):
+        """Each band on its own: stacking them for one detector run was tried
+        and finds fewer of the short words this search is for."""
+        return [self.det(b, min_height=min_h) for b in bands]
+
     def _gap_boxes(self, img, boxes):
         """Short words the detector skips on a busy background (a first name on
         an ID card, over the pyramids) are found when the empty band between
@@ -948,6 +1057,7 @@ class ArabicOcr:
             if above:
                 pairs.append((max(above, key=lambda A: A[1]), B))
         seen = set()
+        bands = []
         for a, b in pairs:
             key = (int(a[1]) // 4, int(b[0]) // 4, int(min(a[2], b[2])) // 20)
             if key in seen:
@@ -960,7 +1070,10 @@ class ArabicOcr:
             band = img[top:bot, x0:x1]
             if band.size == 0:
                 continue
-            cands = [b for b in self.det(band, min_height=max(6.0, 0.4 * h))
+            bands.append((band, x0, top))
+        min_h = max(6.0, 0.4 * h)
+        for (band, x0, top), dets in zip(bands, self._det_bands([b for b, _, _ in bands], min_h, h)):
+            cands = [b for b in dets
                      if _height(b) > 0.4 * h and (b.quad[:, 0].max() - b.quad[:, 0].min()) > 0.6 * h]
             # words the detector still missed (or only caught a scrap of)
             for ib in _ink_words(band, h):

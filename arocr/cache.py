@@ -19,7 +19,7 @@ import pickle
 import cv2
 import numpy as np
 
-CACHE_VERSION = "2026-10-29b"
+CACHE_VERSION = "2026-11-04"
 MAX_FILES = 200                       # oldest results are dropped beyond this
 
 
